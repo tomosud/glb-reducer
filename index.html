@@ -126,6 +126,32 @@
       pointer-events: none;
     }
     .hint { color: var(--muted); font-size: 11px; margin: 4px 0 0; line-height: 1.5; }
+    .outliner {
+      max-height: 240px;
+      overflow: auto;
+      background: #1a1e24;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px;
+      font-size: 12px;
+    }
+    .onode {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .onode:hover { background: #2c323b; }
+    .onode.selected { background: #2b4a6e; }
+    .onode .tw { width: 12px; text-align: center; color: var(--muted); flex: none; }
+    .onode .eye { flex: none; cursor: pointer; font-size: 11px; }
+    .onode .eye.off { opacity: 0.25; }
+    .onode .nm { overflow: hidden; text-overflow: ellipsis; }
+    .onode.joint .nm { color: #d9b36a; }
+    .onode .meta { color: var(--muted); margin-left: auto; font-size: 10px; padding-left: 6px; }
     .checkrow { display: flex; align-items: center; gap: 6px; margin: 6px 0; color: var(--muted); }
     footer { margin-top: 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
     footer a { color: var(--accent); text-decoration: none; }
@@ -153,6 +179,32 @@
         <tr><th>頂点</th><td id="vertBefore">-</td><td class="after" id="vertAfter">-</td></tr>
         <tr><th>サイズ</th><td id="sizeBefore">-</td><td class="after" id="sizeAfter">-</td></tr>
       </table>
+    </section>
+
+    <section>
+      <h2>表示</h2>
+      <div class="row">
+        <label>ワイヤー</label>
+        <div class="seg" style="flex:1">
+          <button id="wireOff" class="active">なし</button>
+          <button id="wireOnly">ワイヤー</button>
+          <button id="wireBoth">重ね</button>
+        </div>
+      </div>
+      <div class="checkrow">
+        <input id="jointsVisible" type="checkbox" />
+        <label for="jointsVisible">ジョイント表示 / 操作</label>
+      </div>
+      <p class="hint">ジョイント表示中は、ビューポートの球をクリック→ギズモで回転できます (ダウンロードには反映されません)。</p>
+    </section>
+
+    <section>
+      <h2>アウトライナー</h2>
+      <div id="outliner" class="outliner"><p class="hint" style="margin:4px">モデル未読み込み</p></div>
+      <div class="row" style="margin-top:8px">
+        <button id="deleteNodeBtn" class="primary" disabled>選択ノードを削除</button>
+      </div>
+      <p class="hint">👁 は表示のみの切替 (出力に影響なし)。削除はダウンロードする GLB からも取り除かれます。</p>
     </section>
 
     <section>
@@ -211,6 +263,9 @@
         <select id="clipSelect" disabled>
           <option value="">(なし)</option>
         </select>
+      </div>
+      <div class="row">
+        <button id="resetPoseBtn" style="width:100%">ポーズをリセット</button>
       </div>
       <p class="hint" id="poseHint">スキンメッシュを含むモデルを読み込むと有効になります。全ボーンに一定の回転を加えて、削減後のスキニング破綻を確認できます。</p>
     </section>

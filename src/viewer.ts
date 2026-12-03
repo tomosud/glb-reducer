@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
@@ -7,6 +8,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { MeshoptDecoder } from 'meshoptimizer';
 
 export type PoseAxis = 'x' | 'y' | 'z';
+export type WireMode = 'shaded' | 'wire' | 'both';
 
 export interface LoadInfo {
   skinned: boolean;
@@ -19,6 +21,10 @@ interface RestTransform {
   quaternion: THREE.Quaternion;
   scale: THREE.Vector3;
 }
+
+const WIRE_NAME = '__wire__';
+
+const sanitize = (name: string) => THREE.PropertyBinding.sanitizeNodeName(name);
 
 export class Viewer {
   private renderer: THREE.WebGLRenderer;
@@ -40,6 +46,7 @@ export class Viewer {
   private gridVisible = true;
 
   private modelRoot: THREE.Group | null = null;
+  private modelRadius = 1;
   private bones: { bone: THREE.Bone; rest: THREE.Quaternion }[] = [];
   private restTransforms: RestTransform[] = [];
   private mixer: THREE.AnimationMixer | null = null;
@@ -49,6 +56,43 @@ export class Viewer {
   private poseAmount = 0;
   private poseAxis: PoseAxis = 'x';
   private framed = false;
+
+  // Wireframe
+  private wireMode: WireMode = 'shaded';
+  private wireMat = new THREE.MeshBasicMaterial({
+    wireframe: true,
+    color: 0x4da3ff,
+    transparent: true,
+    opacity: 0.4,
+    depthWrite: false,
+  });
+
+  // Joint display / manipulation
+  private jointsVisible = false;
+  private markerGroup = new THREE.Group();
+  private markers: { mesh: THREE.Mesh; bone: THREE.Bone }[] = [];
+  private markerGeo = new THREE.SphereGeometry(1, 10, 8);
+  private markerMat = new THREE.MeshBasicMaterial({
+    color: 0x2ec9c9,
+    depthTest: false,
+    transparent: true,
+    opacity: 0.85,
+  });
+  private markerMatSel = new THREE.MeshBasicMaterial({
+    color: 0xffc83c,
+    depthTest: false,
+    transparent: true,
+    opacity: 0.95,
+  });
+  private skelHelper: THREE.SkeletonHelper | null = null;
+  private tcontrols: TransformControls;
+  private selectedBone: THREE.Bone | null = null;
+  private raycaster = new THREE.Raycaster();
+  private tcDragging = false;
+  private lastDragEnd = 0;
+
+  /** Fired when a joint is picked (or deselected) in the viewport. Receives the three.js bone name. */
+  onBoneSelected: ((boneName: string | null) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -70,6 +114,7 @@ export class Viewer {
     this.scene.background = this.roomEnv;
 
     this.setGrid(2);
+    this.scene.add(this.markerGroup);
 
     this.ktx2 = new KTX2Loader()
       .setTranscoderPath('basis/')
@@ -77,6 +122,44 @@ export class Viewer {
     this.loader = new GLTFLoader()
       .setKTX2Loader(this.ktx2)
       .setMeshoptDecoder(MeshoptDecoder);
+
+    this.tcontrols = new TransformControls(this.camera, canvas);
+    this.tcontrols.setMode('rotate');
+    this.tcontrols.setSpace('local');
+    this.tcontrols.setSize(0.65);
+    this.tcontrols.addEventListener('dragging-changed', (e) => {
+      const dragging = !!e.value;
+      this.tcDragging = dragging;
+      if (!dragging) this.lastDragEnd = performance.now();
+      this.controls.enabled = !dragging;
+    });
+    this.scene.add(this.tcontrols.getHelper());
+
+    // Joint picking
+    let downPos: { x: number; y: number } | null = null;
+    canvas.addEventListener('pointerdown', (e) => {
+      downPos = { x: e.clientX, y: e.clientY };
+    });
+    canvas.addEventListener('pointerup', (e) => {
+      if (!downPos) return;
+      const moved = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+      downPos = null;
+      if (moved > 4) return;
+      if (this.tcDragging || performance.now() - this.lastDragEnd < 200) return;
+      if (!this.jointsVisible || !this.markers.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const ndc = new THREE.Vector2(
+        ((e.clientX - rect.left) / rect.width) * 2 - 1,
+        -((e.clientY - rect.top) / rect.height) * 2 + 1,
+      );
+      this.raycaster.setFromCamera(ndc, this.camera);
+      const hits = this.raycaster.intersectObjects(
+        this.markers.map((m) => m.mesh),
+        false,
+      );
+      const bone = hits.length ? (hits[0].object.userData.bone as THREE.Bone) : null;
+      this.selectBone(bone, true);
+    });
 
     const parent = canvas.parentElement!;
     const resize = () => {
@@ -92,6 +175,10 @@ export class Viewer {
     this.renderer.setAnimationLoop(() => {
       const dt = this.clock.getDelta();
       if (this.mixer && this.activeAction) this.mixer.update(dt);
+      if (this.jointsVisible && this.markers.length && this.modelRoot) {
+        this.modelRoot.updateMatrixWorld(true);
+        for (const m of this.markers) m.mesh.position.setFromMatrixPosition(m.bone.matrixWorld);
+      }
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
     });
@@ -133,6 +220,8 @@ export class Viewer {
           this.frameModel(keepCamera && this.framed);
           this.framed = true;
           this.applyPose();
+          this.applyWireMode();
+          this.rebuildJointHelpers();
 
           resolve({
             skinned: this.bones.length > 0,
@@ -145,14 +234,18 @@ export class Viewer {
   }
 
   private clearModel() {
+    this.tcontrols.detach();
+    this.selectedBone = null;
+    this.removeJointHelpers();
     if (this.modelRoot) {
       this.scene.remove(this.modelRoot);
       this.modelRoot.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
-        if (mesh.isMesh) {
+        if (mesh.isMesh && mesh.name !== WIRE_NAME) {
           mesh.geometry.dispose();
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           for (const m of mats) {
+            if (m === this.wireMat) continue;
             for (const v of Object.values(m)) {
               if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose();
             }
@@ -176,6 +269,7 @@ export class Viewer {
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const radius = Math.max(size.length() / 2, 0.001);
+    this.modelRadius = radius;
 
     this.camera.near = radius / 100;
     this.camera.far = radius * 100;
@@ -207,6 +301,111 @@ export class Viewer {
     if (this.grid) this.grid.visible = v;
   }
 
+  /** Show/hide a node (by glTF document node name). View-only. */
+  setVisibleByDocName(docName: string, visible: boolean) {
+    const obj = this.modelRoot?.getObjectByName(sanitize(docName));
+    if (obj) obj.visible = visible;
+  }
+
+  // ---- wireframe ----
+
+  setWireMode(mode: WireMode) {
+    this.wireMode = mode;
+    this.applyWireMode();
+  }
+
+  private applyWireMode() {
+    if (!this.modelRoot) return;
+    const wire = this.wireMode === 'wire';
+    const both = this.wireMode === 'both';
+    const toAdd: { parent: THREE.Mesh; overlay: THREE.Mesh }[] = [];
+    this.modelRoot.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || mesh.name === WIRE_NAME) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        const mm = m as THREE.MeshStandardMaterial;
+        mm.wireframe = wire;
+        mm.polygonOffset = both;
+        mm.polygonOffsetFactor = 1;
+        mm.polygonOffsetUnits = 1;
+        mm.needsUpdate = true;
+      }
+      let overlay = mesh.children.find((c) => c.name === WIRE_NAME) as THREE.Mesh | undefined;
+      if (both && !overlay) {
+        if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) {
+          const sm = mesh as THREE.SkinnedMesh;
+          const o = new THREE.SkinnedMesh(sm.geometry, this.wireMat);
+          o.bind(sm.skeleton, sm.bindMatrix);
+          overlay = o;
+        } else {
+          overlay = new THREE.Mesh(mesh.geometry, this.wireMat);
+        }
+        overlay.name = WIRE_NAME;
+        overlay.frustumCulled = false;
+        overlay.raycast = () => {};
+        toAdd.push({ parent: mesh, overlay });
+      }
+      if (overlay) overlay.visible = both;
+    });
+    for (const { parent, overlay } of toAdd) parent.add(overlay);
+  }
+
+  // ---- joints ----
+
+  setJointsVisible(v: boolean) {
+    this.jointsVisible = v;
+    this.rebuildJointHelpers();
+    if (!v) this.selectBone(null, false);
+  }
+
+  private rebuildJointHelpers() {
+    this.removeJointHelpers();
+    if (!this.jointsVisible || !this.bones.length || !this.modelRoot) return;
+    this.skelHelper = new THREE.SkeletonHelper(this.modelRoot);
+    this.scene.add(this.skelHelper);
+    const s = this.modelRadius * 0.018;
+    for (const { bone } of this.bones) {
+      const mesh = new THREE.Mesh(this.markerGeo, this.markerMat);
+      mesh.scale.setScalar(s);
+      mesh.renderOrder = 999;
+      mesh.userData.bone = bone;
+      this.markerGroup.add(mesh);
+      this.markers.push({ mesh, bone });
+    }
+  }
+
+  private removeJointHelpers() {
+    if (this.skelHelper) {
+      this.scene.remove(this.skelHelper);
+      this.skelHelper.dispose();
+      this.skelHelper = null;
+    }
+    this.markerGroup.clear();
+    this.markers = [];
+  }
+
+  private selectBone(bone: THREE.Bone | null, fireCallback: boolean) {
+    this.selectedBone = bone;
+    for (const m of this.markers) {
+      m.mesh.material = m.bone === bone ? this.markerMatSel : this.markerMat;
+    }
+    if (bone) this.tcontrols.attach(bone);
+    else this.tcontrols.detach();
+    if (fireCallback) this.onBoneSelected?.(bone ? bone.name : null);
+  }
+
+  /** Select a joint by glTF document node name (null to deselect). */
+  selectBoneByDocName(docName: string | null) {
+    if (!docName) {
+      this.selectBone(null, false);
+      return;
+    }
+    const name = sanitize(docName);
+    const found = this.bones.find((b) => b.bone.name === name)?.bone ?? null;
+    this.selectBone(found, false);
+  }
+
   // ---- pose / animation ----
 
   setPose(amount: number, axis: PoseAxis) {
@@ -227,6 +426,16 @@ export class Viewer {
     const q = new THREE.Quaternion().setFromAxisAngle(axisVec, angle);
     for (const { bone, rest } of this.bones) {
       bone.quaternion.copy(rest).multiply(q);
+    }
+  }
+
+  /** Restore every node to its loaded rest transform (slider + gizmo edits cleared). */
+  resetPose() {
+    this.poseAmount = 0;
+    for (const t of this.restTransforms) {
+      t.obj.position.copy(t.position);
+      t.obj.quaternion.copy(t.quaternion);
+      t.obj.scale.copy(t.scale);
     }
   }
 

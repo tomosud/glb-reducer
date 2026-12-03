@@ -1,4 +1,4 @@
-import { Document, Primitive, WebIO, type Transform } from '@gltf-transform/core';
+import { Document, Node, Primitive, WebIO, type Transform } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import {
   cloneDocument,
@@ -8,6 +8,7 @@ import {
   weld,
 } from '@gltf-transform/functions';
 import { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer';
+import { PropertyBinding } from 'three';
 
 export async function createIO(): Promise<WebIO> {
   await MeshoptDecoder.ready;
@@ -92,9 +93,75 @@ export async function reduceDocument(src: Document, opts: ReduceOptions): Promis
       error: opts.error,
       lockBorder: opts.lockBorder,
     }),
-    prune(),
+    prune({ keepLeaves: true }),
   );
   await doc.transform(...transforms);
+  return doc;
+}
+
+/**
+ * Gives every node a name that is unique even after three.js name
+ * sanitization, so the viewer and the document can be cross-referenced.
+ * Existing unique names are kept as-is.
+ */
+export function ensureUniqueNodeNames(doc: Document) {
+  const seen = new Set<string>();
+  doc.getRoot().listNodes().forEach((node, i) => {
+    let name = node.getName() || `node_${i}`;
+    let key = PropertyBinding.sanitizeNodeName(name);
+    let n = 1;
+    while (seen.has(key)) {
+      name = `${node.getName() || 'node'}_${i}${n > 1 ? `_${n}` : ''}`;
+      key = PropertyBinding.sanitizeNodeName(name);
+      n++;
+    }
+    seen.add(key);
+    node.setName(name);
+  });
+}
+
+/**
+ * Returns an error message if deleting the named node would break skinning
+ * (its subtree contains joints used by a skinned mesh outside the subtree).
+ */
+export function findDeletionBlocker(doc: Document, name: string): string | null {
+  const root = doc.getRoot();
+  const target = root.listNodes().find((n) => n.getName() === name);
+  if (!target) return null;
+  const subtree = new Set<Node>();
+  const collect = (node: Node) => {
+    subtree.add(node);
+    for (const c of node.listChildren()) collect(c);
+  };
+  collect(target);
+
+  for (const skin of root.listSkins()) {
+    if (!skin.listJoints().some((j) => subtree.has(j))) continue;
+    const users = root.listNodes().filter((n) => n.getSkin() === skin);
+    if (users.some((u) => !subtree.has(u))) {
+      return 'このノード配下にスキンのジョイントが含まれています。削除するとスキニングが壊れるため削除できません (メッシュごと削除する場合は親ノードを選択してください)。';
+    }
+  }
+  return null;
+}
+
+/** Clones the source document and removes the named nodes (whole subtrees), then prunes orphans. */
+export async function buildWorkingDocument(
+  src: Document,
+  deletedNames: Set<string>,
+): Promise<Document> {
+  const doc = cloneDocument(src);
+  if (deletedNames.size) {
+    const disposeRecursive = (node: Node) => {
+      for (const c of node.listChildren()) disposeRecursive(c);
+      node.dispose();
+    };
+    for (const node of [...doc.getRoot().listNodes()]) {
+      if (node.isDisposed()) continue;
+      if (deletedNames.has(node.getName())) disposeRecursive(node);
+    }
+    await doc.transform(prune({ keepLeaves: true }));
+  }
   return doc;
 }
 
