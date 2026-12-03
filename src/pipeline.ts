@@ -3,7 +3,9 @@ import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import {
   cloneDocument,
   compactPrimitive,
+  meshopt,
   prune,
+  quantize,
   simplify,
   weld,
 } from '@gltf-transform/functions';
@@ -77,6 +79,10 @@ export interface ReduceOptions {
   lockBorder: boolean;
   /** If > 0, force-merge vertices within this distance first (position only). */
   weldDistance: number;
+  /** Quantize attributes (KHR_mesh_quantization) to shrink the file. */
+  quantize: boolean;
+  /** Compress with EXT_meshopt_compression (implies quantization). */
+  compress: boolean;
 }
 
 /** Clones the document and applies weld + meshopt simplification. */
@@ -94,9 +100,49 @@ export async function reduceDocument(src: Document, opts: ReduceOptions): Promis
       lockBorder: opts.lockBorder,
     }),
     prune({ keepLeaves: true }),
+    sparsifyMorphTargets(),
   );
+  if (opts.compress) {
+    transforms.push(meshopt({ encoder: MeshoptEncoder }));
+  } else if (opts.quantize) {
+    transforms.push(quantize());
+  }
   await doc.transform(...transforms);
   return doc;
+}
+
+/**
+ * Marks mostly-zero morph-target attribute accessors as sparse so the writer
+ * stores them compactly. Simplification rebuilds these arrays densely, which
+ * can otherwise make a blendshape-heavy model LARGER than the input.
+ */
+function sparsifyMorphTargets(): Transform {
+  return (doc: Document) => {
+    for (const mesh of doc.getRoot().listMeshes()) {
+      for (const prim of mesh.listPrimitives()) {
+        for (const target of prim.listTargets()) {
+          for (const attr of target.listAttributes()) {
+            const arr = attr.getArray();
+            if (!arr) continue;
+            const elementSize = attr.getElementSize();
+            const count = attr.getCount();
+            let nonZero = 0;
+            for (let i = 0; i < count; i++) {
+              const base = i * elementSize;
+              for (let c = 0; c < elementSize; c++) {
+                if (arr[base + c] !== 0) {
+                  nonZero++;
+                  break;
+                }
+              }
+            }
+            // Sparse stores index + element per non-zero entry; worth it below ~65%.
+            attr.setSparse(count > 0 && nonZero / count < 0.65);
+          }
+        }
+      }
+    }
+  };
 }
 
 /**
@@ -145,12 +191,37 @@ export function findDeletionBlocker(doc: Document, name: string): string | null 
   return null;
 }
 
-/** Clones the source document and removes the named nodes (whole subtrees), then prunes orphans. */
+export interface NodeTRS {
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  scale: [number, number, number];
+}
+
+/**
+ * Clones the source document, applies recorded local-transform edits
+ * (by node name), removes the named nodes (whole subtrees) and prunes orphans.
+ */
 export async function buildWorkingDocument(
   src: Document,
   deletedNames: Set<string>,
+  nodeTransforms?: Map<string, NodeTRS>,
+  deletedMorphs?: Map<string, Set<number>>,
 ): Promise<Document> {
   const doc = cloneDocument(src);
+  if (deletedMorphs?.size) {
+    for (const [nodeName, indices] of deletedMorphs) {
+      if (indices.size) removeMorphTargets(doc, nodeName, indices);
+    }
+  }
+  if (nodeTransforms?.size) {
+    for (const node of doc.getRoot().listNodes()) {
+      const trs = nodeTransforms.get(node.getName());
+      if (!trs) continue;
+      node.setTranslation(trs.position);
+      node.setRotation(trs.quaternion);
+      node.setScale(trs.scale);
+    }
+  }
   if (deletedNames.size) {
     const disposeRecursive = (node: Node) => {
       for (const c of node.listChildren()) disposeRecursive(c);
@@ -217,6 +288,90 @@ function weldByPosition(tolerance: number): Transform {
       }
     }
   };
+}
+
+export interface MorphTargetInfo {
+  index: number;
+  name: string;
+}
+
+/** Lists the morph targets of the mesh attached to the named node. */
+export function listMorphTargets(doc: Document, nodeName: string): MorphTargetInfo[] {
+  const node = doc.getRoot().listNodes().find((n) => n.getName() === nodeName);
+  const mesh = node?.getMesh();
+  const prim = mesh?.listPrimitives()[0];
+  if (!mesh || !prim) return [];
+  const names = (mesh.getExtras() as { targetNames?: unknown } | null)?.targetNames;
+  const nameList = Array.isArray(names) ? (names as string[]) : null;
+  return prim.listTargets().map((t, i) => ({
+    index: i,
+    name: nameList?.[i] || t.getName() || `target_${i}`,
+  }));
+}
+
+/**
+ * Removes the given morph-target indices from the mesh on the named node:
+ * primitive targets, extras.targetNames, default weights, and any `weights`
+ * animation channels (their sampler output is re-packed; if no targets
+ * remain, those channels are removed).
+ */
+function removeMorphTargets(doc: Document, nodeName: string, indices: Set<number>) {
+  const root = doc.getRoot();
+  const node = root.listNodes().find((n) => n.getName() === nodeName);
+  const mesh = node?.getMesh();
+  if (!node || !mesh) return;
+  const total = mesh.listPrimitives()[0]?.listTargets().length ?? 0;
+  if (!total) return;
+  const keep: number[] = [];
+  for (let i = 0; i < total; i++) if (!indices.has(i)) keep.push(i);
+
+  for (const prim of mesh.listPrimitives()) {
+    prim.listTargets().forEach((t, i) => {
+      if (indices.has(i)) t.dispose();
+    });
+  }
+
+  const extras = { ...(mesh.getExtras() ?? {}) } as { targetNames?: string[] };
+  if (Array.isArray(extras.targetNames)) {
+    extras.targetNames = keep.map((i) => extras.targetNames![i]);
+    mesh.setExtras(extras);
+  }
+  const mw = mesh.getWeights();
+  if (mw.length) mesh.setWeights(keep.map((i) => mw[i] ?? 0));
+  const users = root.listNodes().filter((n) => n.getMesh() === mesh);
+  for (const u of users) {
+    const nw = u.getWeights();
+    if (nw.length) u.setWeights(keep.map((i) => nw[i] ?? 0));
+  }
+
+  for (const anim of root.listAnimations()) {
+    for (const ch of anim.listChannels()) {
+      if (ch.getTargetPath() !== 'weights') continue;
+      const tn = ch.getTargetNode();
+      if (!tn || !users.includes(tn)) continue;
+      const sampler = ch.getSampler();
+      const out = sampler?.getOutput();
+      const input = sampler?.getInput();
+      if (!sampler || !out || !input) continue;
+      if (keep.length === 0) {
+        ch.dispose();
+        continue;
+      }
+      const frames = input.getCount();
+      const arr = out.getArray()!;
+      const stride = arr.length / frames; // total * (1 | 3 for cubicspline)
+      const sets = Math.round(stride / total);
+      const Ctor = arr.constructor as new (n: number) => typeof arr;
+      const dst = new Ctor(frames * sets * keep.length);
+      let w = 0;
+      for (let f = 0; f < frames; f++) {
+        for (let s = 0; s < sets; s++) {
+          for (const k of keep) dst[w++] = arr[f * stride + s * total + k];
+        }
+      }
+      out.setArray(dst);
+    }
+  }
 }
 
 export interface MeshStats {

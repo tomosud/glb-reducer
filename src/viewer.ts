@@ -9,10 +9,17 @@ import { MeshoptDecoder } from 'meshoptimizer';
 
 export type PoseAxis = 'x' | 'y' | 'z';
 export type WireMode = 'shaded' | 'wire' | 'both';
+export type GizmoMode = 'translate' | 'rotate';
 
 export interface LoadInfo {
   skinned: boolean;
   clipNames: string[];
+}
+
+export interface LocalTRS {
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  scale: [number, number, number];
 }
 
 interface RestTransform {
@@ -25,6 +32,9 @@ interface RestTransform {
 const WIRE_NAME = '__wire__';
 
 const sanitize = (name: string) => THREE.PropertyBinding.sanitizeNodeName(name);
+
+const isBone = (obj: THREE.Object3D | null): obj is THREE.Bone =>
+  !!obj && (obj as THREE.Bone).isBone === true;
 
 export class Viewer {
   private renderer: THREE.WebGLRenderer;
@@ -67,7 +77,7 @@ export class Viewer {
     depthWrite: false,
   });
 
-  // Joint display / manipulation
+  // Joint display
   private jointsVisible = false;
   private markerGroup = new THREE.Group();
   private markers: { mesh: THREE.Mesh; bone: THREE.Bone }[] = [];
@@ -85,14 +95,23 @@ export class Viewer {
     opacity: 0.95,
   });
   private skelHelper: THREE.SkeletonHelper | null = null;
+
+  // Selection / gizmo
   private tcontrols: TransformControls;
-  private selectedBone: THREE.Bone | null = null;
+  private selectedObj: THREE.Object3D | null = null;
+  private boxHelper: THREE.BoxHelper | null = null;
+  private gizmoMode: GizmoMode = 'rotate';
   private raycaster = new THREE.Raycaster();
   private tcDragging = false;
   private lastDragEnd = 0;
+  private downPos: { x: number; y: number; button: number; alt: boolean } | null = null;
 
-  /** Fired when a joint is picked (or deselected) in the viewport. Receives the three.js bone name. */
-  onBoneSelected: ((boneName: string | null) => void) | null = null;
+  /** Sanitized three.js names of pickable glTF document nodes (set by the app after load). */
+  knownNames = new Set<string>();
+  /** Fired when a node is picked in the viewport (sanitized three.js name, or null = deselect). */
+  onNodeSelected: ((threeName: string | null, bone: boolean) => void) | null = null;
+  /** Fired after a non-joint node is moved/rotated with the gizmo (local TRS, glTF order). */
+  onNodeTransformed: ((threeName: string, local: LocalTRS) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -103,8 +122,37 @@ export class Viewer {
     this.camera = new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
     this.camera.position.set(2, 1.5, 3);
 
+    // Maya-style navigation: Alt+LMB tumble / MMB pan / Alt+RMB dolly / wheel zoom.
+    // Plain LMB (and RMB) are reserved for selection. This capture listener is
+    // registered BEFORE OrbitControls adds its own, so it can block them.
+    canvas.addEventListener(
+      'pointerdown',
+      (e) => {
+        this.downPos = { x: e.clientX, y: e.clientY, button: e.button, alt: e.altKey };
+        const overGizmo =
+          this.tcontrols &&
+          (this.tcontrols as unknown as { axis: string | null }).axis != null;
+        if (!overGizmo && !e.altKey && (e.button === 0 || e.button === 2)) {
+          e.stopImmediatePropagation();
+        }
+      },
+      true,
+    );
+
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.DOLLY,
+    };
+    window.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() === 'f' && !e.repeat) {
+        const t = document.activeElement?.tagName;
+        if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return;
+        this.frameSelection();
+      }
+    });
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -130,35 +178,23 @@ export class Viewer {
     this.tcontrols.addEventListener('dragging-changed', (e) => {
       const dragging = !!e.value;
       this.tcDragging = dragging;
-      if (!dragging) this.lastDragEnd = performance.now();
       this.controls.enabled = !dragging;
+      if (!dragging) {
+        this.lastDragEnd = performance.now();
+        this.commitTransformEdit();
+      }
     });
     this.scene.add(this.tcontrols.getHelper());
 
-    // Joint picking
-    let downPos: { x: number; y: number } | null = null;
-    canvas.addEventListener('pointerdown', (e) => {
-      downPos = { x: e.clientX, y: e.clientY };
-    });
+    // Picking (joints + meshes); click on empty space deselects.
     canvas.addEventListener('pointerup', (e) => {
-      if (!downPos) return;
-      const moved = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
-      downPos = null;
+      const d = this.downPos;
+      this.downPos = null;
+      if (!d || d.button !== 0 || d.alt || e.altKey) return;
+      const moved = Math.hypot(e.clientX - d.x, e.clientY - d.y);
       if (moved > 4) return;
       if (this.tcDragging || performance.now() - this.lastDragEnd < 200) return;
-      if (!this.jointsVisible || !this.markers.length) return;
-      const rect = canvas.getBoundingClientRect();
-      const ndc = new THREE.Vector2(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1,
-      );
-      this.raycaster.setFromCamera(ndc, this.camera);
-      const hits = this.raycaster.intersectObjects(
-        this.markers.map((m) => m.mesh),
-        false,
-      );
-      const bone = hits.length ? (hits[0].object.userData.bone as THREE.Bone) : null;
-      this.selectBone(bone, true);
+      this.pick(e, canvas);
     });
 
     const parent = canvas.parentElement!;
@@ -179,8 +215,130 @@ export class Viewer {
         this.modelRoot.updateMatrixWorld(true);
         for (const m of this.markers) m.mesh.position.setFromMatrixPosition(m.bone.matrixWorld);
       }
+      this.boxHelper?.update();
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
+    });
+  }
+
+  /** Frame the selected node (or the whole model) in view — Maya's F. */
+  frameSelection() {
+    if (!this.modelRoot) return;
+    let box: THREE.Box3 | null = null;
+    const obj = this.selectedObj;
+    if (obj) {
+      if (isBone(obj)) {
+        const p = new THREE.Vector3().setFromMatrixPosition(obj.matrixWorld);
+        const r = this.modelRadius * 0.15;
+        box = new THREE.Box3(p.clone().subScalar(r), p.clone().addScalar(r));
+      } else {
+        box = new THREE.Box3().setFromObject(obj);
+      }
+    }
+    if (!box || box.isEmpty()) box = new THREE.Box3().setFromObject(this.modelRoot);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.001);
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.camera.position.copy(center).addScaledVector(dir, radius * 2.4);
+    this.controls.target.copy(center);
+    this.controls.update();
+  }
+
+  // ---- picking / selection ----
+
+  private pick(e: PointerEvent, canvas: HTMLCanvasElement) {
+    if (!this.modelRoot) return;
+    const rect = canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      -((e.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+
+    const markerHit = this.jointsVisible
+      ? this.raycaster.intersectObjects(
+          this.markers.map((m) => m.mesh),
+          false,
+        )[0]
+      : undefined;
+    const meshHit = this.raycaster.intersectObject(this.modelRoot, true)[0];
+
+    // Prefer the joint sphere unless a mesh surface is clearly in front of it.
+    const markerSlack = this.modelRadius * 0.08;
+    if (markerHit && (!meshHit || markerHit.distance <= meshHit.distance + markerSlack)) {
+      this.selectObject(markerHit.object.userData.bone as THREE.Bone, true);
+      return;
+    }
+    if (meshHit) {
+      let obj: THREE.Object3D | null = meshHit.object;
+      while (obj && obj !== this.modelRoot) {
+        if (!isBone(obj) && this.knownNames.has(obj.name)) break;
+        obj = obj.parent;
+      }
+      if (obj && obj !== this.modelRoot) {
+        this.selectObject(obj, true);
+        return;
+      }
+    }
+    this.selectObject(null, true);
+  }
+
+  private selectObject(obj: THREE.Object3D | null, fire: boolean) {
+    this.selectedObj = obj;
+    const bone = isBone(obj) ? obj : null;
+    for (const m of this.markers) {
+      m.mesh.material = m.bone === bone ? this.markerMatSel : this.markerMat;
+    }
+    if (this.boxHelper) {
+      this.scene.remove(this.boxHelper);
+      this.boxHelper.dispose();
+      this.boxHelper = null;
+    }
+    if (obj) {
+      this.tcontrols.attach(obj);
+      this.tcontrols.setMode(this.gizmoMode);
+      if (!bone) {
+        this.boxHelper = new THREE.BoxHelper(obj, 0xffc83c);
+        this.scene.add(this.boxHelper);
+      }
+    } else {
+      this.tcontrols.detach();
+    }
+    if (fire) this.onNodeSelected?.(obj ? obj.name : null, !!bone);
+  }
+
+  /** Select a node by glTF document node name (null to deselect). */
+  selectByDocName(docName: string | null) {
+    if (!docName || !this.modelRoot) {
+      this.selectObject(null, false);
+      return;
+    }
+    const name = sanitize(docName);
+    const fromBones = this.bones.find((b) => b.bone.name === name)?.bone;
+    const obj = fromBones ?? this.modelRoot.getObjectByName(name) ?? null;
+    this.selectObject(obj, false);
+  }
+
+  setGizmoMode(mode: GizmoMode) {
+    this.gizmoMode = mode;
+    if (this.selectedObj) this.tcontrols.setMode(mode);
+  }
+
+  private commitTransformEdit() {
+    const obj = this.selectedObj;
+    if (!obj || isBone(obj)) return; // joint edits are view-only
+    // Keep rest transforms in sync so pose/animation restore doesn't undo the move.
+    const rest = this.restTransforms.find((t) => t.obj === obj);
+    if (rest) {
+      rest.position.copy(obj.position);
+      rest.quaternion.copy(obj.quaternion);
+      rest.scale.copy(obj.scale);
+    }
+    this.onNodeTransformed?.(obj.name, {
+      position: obj.position.toArray() as [number, number, number],
+      quaternion: obj.quaternion.toArray() as [number, number, number, number],
+      scale: obj.scale.toArray() as [number, number, number],
     });
   }
 
@@ -234,8 +392,7 @@ export class Viewer {
   }
 
   private clearModel() {
-    this.tcontrols.detach();
-    this.selectedBone = null;
+    this.selectObject(null, false);
     this.removeJointHelpers();
     if (this.modelRoot) {
       this.scene.remove(this.modelRoot);
@@ -356,7 +513,7 @@ export class Viewer {
   setJointsVisible(v: boolean) {
     this.jointsVisible = v;
     this.rebuildJointHelpers();
-    if (!v) this.selectBone(null, false);
+    if (!v && isBone(this.selectedObj)) this.selectObject(null, false);
   }
 
   private rebuildJointHelpers() {
@@ -366,7 +523,10 @@ export class Viewer {
     this.scene.add(this.skelHelper);
     const s = this.modelRadius * 0.018;
     for (const { bone } of this.bones) {
-      const mesh = new THREE.Mesh(this.markerGeo, this.markerMat);
+      const mesh = new THREE.Mesh(
+        this.markerGeo,
+        bone === this.selectedObj ? this.markerMatSel : this.markerMat,
+      );
       mesh.scale.setScalar(s);
       mesh.renderOrder = 999;
       mesh.userData.bone = bone;
@@ -383,27 +543,6 @@ export class Viewer {
     }
     this.markerGroup.clear();
     this.markers = [];
-  }
-
-  private selectBone(bone: THREE.Bone | null, fireCallback: boolean) {
-    this.selectedBone = bone;
-    for (const m of this.markers) {
-      m.mesh.material = m.bone === bone ? this.markerMatSel : this.markerMat;
-    }
-    if (bone) this.tcontrols.attach(bone);
-    else this.tcontrols.detach();
-    if (fireCallback) this.onBoneSelected?.(bone ? bone.name : null);
-  }
-
-  /** Select a joint by glTF document node name (null to deselect). */
-  selectBoneByDocName(docName: string | null) {
-    if (!docName) {
-      this.selectBone(null, false);
-      return;
-    }
-    const name = sanitize(docName);
-    const found = this.bones.find((b) => b.bone.name === name)?.bone ?? null;
-    this.selectBone(found, false);
   }
 
   // ---- pose / animation ----
@@ -429,7 +568,7 @@ export class Viewer {
     }
   }
 
-  /** Restore every node to its loaded rest transform (slider + gizmo edits cleared). */
+  /** Restore every node to its rest transform (slider + joint gizmo edits cleared). */
   resetPose() {
     this.poseAmount = 0;
     for (const t of this.restTransforms) {

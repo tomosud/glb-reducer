@@ -1,13 +1,15 @@
 import type { Document, WebIO } from '@gltf-transform/core';
 import { PropertyBinding } from 'three';
-import { Viewer, type PoseAxis, type WireMode } from './viewer';
+import { Viewer, type GizmoMode, type PoseAxis, type WireMode } from './viewer';
 import {
   buildWorkingDocument,
+  type NodeTRS,
   createIO,
   ensureUniqueNodeNames,
   findDeletionBlocker,
   formatBytes,
   getStats,
+  listMorphTargets,
   readModelFiles,
   reduceDocument,
   toGLB,
@@ -29,6 +31,8 @@ const errorInput = $<HTMLInputElement>('errorTol');
 const errorVal = $<HTMLSpanElement>('errorVal');
 const lockBorder = $<HTMLInputElement>('lockBorder');
 const weldTol = $<HTMLInputElement>('weldTol');
+const quantizeInput = $<HTMLInputElement>('quantizeOut');
+const compressInput = $<HTMLInputElement>('compressOut');
 const reduceBtn = $<HTMLButtonElement>('reduceBtn');
 const showOriginalBtn = $<HTMLButtonElement>('showOriginal');
 const showReducedBtn = $<HTMLButtonElement>('showReduced');
@@ -37,10 +41,19 @@ const downloadBtn = $<HTMLButtonElement>('downloadBtn');
 const wireOff = $<HTMLButtonElement>('wireOff');
 const wireOnly = $<HTMLButtonElement>('wireOnly');
 const wireBoth = $<HTMLButtonElement>('wireBoth');
+const gizmoMove = $<HTMLButtonElement>('gizmoMove');
+const gizmoRotate = $<HTMLButtonElement>('gizmoRotate');
 const jointsVisibleInput = $<HTMLInputElement>('jointsVisible');
 
 const outlinerEl = $<HTMLDivElement>('outliner');
+const outlinerAllBtn = $<HTMLButtonElement>('outlinerAll');
+const outlinerMeshBtn = $<HTMLButtonElement>('outlinerMesh');
 const deleteNodeBtn = $<HTMLButtonElement>('deleteNodeBtn');
+
+const morphList = $<HTMLDivElement>('morphList');
+const morphDeleteBtn = $<HTMLButtonElement>('morphDeleteBtn');
+const morphDeleteAllBtn = $<HTMLButtonElement>('morphDeleteAllBtn');
+const morphResetBtn = $<HTMLButtonElement>('morphResetBtn');
 
 const poseAmount = $<HTMLInputElement>('poseAmount');
 const poseVal = $<HTMLSpanElement>('poseVal');
@@ -65,10 +78,12 @@ const HDRIS = [
 interface AppState {
   io: WebIO | null;
   name: string;
+  /** Total byte size of the dropped input files. */
+  inputSize: number;
   /** Loaded document; never mutated after load. */
   originalDoc: Document | null;
   originalBytes: Uint8Array | null;
-  /** originalDoc with deletions applied (same object as originalDoc when no deletions). */
+  /** originalDoc with deletions / node moves applied (same object when no edits). */
   workingDoc: Document | null;
   workingBytes: Uint8Array | null;
   reducedBytes: Uint8Array | null;
@@ -76,6 +91,9 @@ interface AppState {
   skinned: boolean;
   deletedNames: Set<string>;
   hiddenNames: Set<string>;
+  nodeTransforms: Map<string, NodeTRS>;
+  deletedMorphs: Map<string, Set<number>>;
+  workingDirty: boolean;
   selectedName: string | null;
   selectedIsJoint: boolean;
 }
@@ -83,6 +101,7 @@ interface AppState {
 const state: AppState = {
   io: null,
   name: '',
+  inputSize: 0,
   originalDoc: null,
   originalBytes: null,
   workingDoc: null,
@@ -92,6 +111,9 @@ const state: AppState = {
   skinned: false,
   deletedNames: new Set(),
   hiddenNames: new Set(),
+  nodeTransforms: new Map(),
+  deletedMorphs: new Map(),
+  workingDirty: false,
   selectedName: null,
   selectedIsJoint: false,
 };
@@ -99,6 +121,7 @@ const state: AppState = {
 let reducedDoc: Document | null = null;
 const collapsed = new Set<string>();
 let sanitizedToDoc = new Map<string, string>();
+let outlinerMeshOnly = false;
 
 const viewer = new Viewer(canvas);
 
@@ -135,11 +158,11 @@ const exposureFromSlider = (v: number) => 2 ** (v / 10); // 0.125 .. 8
 
 function updateStats() {
   const set = (id: string, text: string) => ($<HTMLTableCellElement>(id).textContent = text);
-  if (state.workingDoc && state.workingBytes) {
+  if (state.workingDoc) {
     const s = getStats(state.workingDoc);
     set('triBefore', s.triangles.toLocaleString());
     set('vertBefore', s.vertices.toLocaleString());
-    set('sizeBefore', formatBytes(state.workingBytes.length));
+    set('sizeBefore', formatBytes(state.inputSize));
   } else {
     set('triBefore', '-');
     set('vertBefore', '-');
@@ -159,13 +182,25 @@ function updateStats() {
   }
 }
 
+function hasEdits(): boolean {
+  if (state.deletedNames.size > 0 || state.nodeTransforms.size > 0) return true;
+  for (const s of state.deletedMorphs.values()) if (s.size) return true;
+  return false;
+}
+
 function updateDownloadState() {
   const reducedShown = state.view === 'reduced' && !!state.reducedBytes;
-  const editedOriginal = state.view === 'original' && state.deletedNames.size > 0 && !!state.workingBytes;
+  const editedOriginal = state.view === 'original' && hasEdits() && !!state.workingDoc;
   downloadBtn.disabled = !(reducedShown || editedOriginal);
 }
 
 // ---------- outliner ----------
+
+type DocNode = ReturnType<Document['getRoot']>['listNodes'] extends () => infer R
+  ? R extends (infer N)[]
+    ? N
+    : never
+  : never;
 
 function buildOutliner() {
   outlinerEl.innerHTML = '';
@@ -178,16 +213,29 @@ function buildOutliner() {
   sanitizedToDoc = new Map(
     root.listNodes().map((n) => [PropertyBinding.sanitizeNodeName(n.getName()), n.getName()]),
   );
+  viewer.knownNames = new Set(sanitizedToDoc.keys());
   const joints = new Set(root.listSkins().flatMap((s) => s.listJoints()));
+
+  const meshDeep = new Map<DocNode, boolean>();
+  const hasMeshDeep = (node: DocNode): boolean => {
+    const cached = meshDeep.get(node);
+    if (cached !== undefined) return cached;
+    let v = !!node.getMesh();
+    if (!v) v = node.listChildren().some((c) => hasMeshDeep(c as DocNode));
+    meshDeep.set(node, v);
+    return v;
+  };
+
   const frag = document.createDocumentFragment();
   let count = 0;
   const LIMIT = 1500;
 
-  type DocNode = ReturnType<typeof root.listNodes>[number];
   const addNode = (node: DocNode, depth: number) => {
+    if (outlinerMeshOnly && !hasMeshDeep(node)) return;
     if (count++ > LIMIT) return;
     const name = node.getName();
-    const kids = node.listChildren();
+    const kids = node.listChildren() as DocNode[];
+    const shownKids = outlinerMeshOnly ? kids.filter((k) => hasMeshDeep(k)) : kids;
     const mesh = node.getMesh();
     let tris = 0;
     if (mesh) {
@@ -202,13 +250,14 @@ function buildOutliner() {
     const row = document.createElement('div');
     row.className =
       'onode' + (isJoint ? ' joint' : '') + (state.selectedName === name ? ' selected' : '');
-    row.style.paddingLeft = `${depth * 12 + 2}px`;
+    row.style.paddingLeft = `${depth * 10 + 2}px`;
+    row.title = name;
 
     const expanded = !collapsed.has(name);
     const tw = document.createElement('span');
     tw.className = 'tw';
-    tw.textContent = kids.length ? (expanded ? '▾' : '▸') : '·';
-    if (kids.length) {
+    tw.textContent = shownKids.length ? (expanded ? '▾' : '▸') : '·';
+    if (shownKids.length) {
       tw.onclick = (e) => {
         e.stopPropagation();
         collapsed.has(name) ? collapsed.delete(name) : collapsed.add(name);
@@ -237,11 +286,11 @@ function buildOutliner() {
     row.onclick = () => selectNode(name, isJoint);
     frag.append(row);
 
-    if (expanded) for (const k of kids) addNode(k, depth + 1);
+    if (expanded) for (const k of shownKids) addNode(k, depth + 1);
   };
 
   for (const scene of root.listScenes()) {
-    for (const n of scene.listChildren()) addNode(n, 0);
+    for (const n of scene.listChildren()) addNode(n as DocNode, 0);
   }
   if (count > LIMIT) {
     const p = document.createElement('p');
@@ -250,35 +299,48 @@ function buildOutliner() {
     p.textContent = `ノードが多いため ${LIMIT} 件で打ち切りました`;
     frag.append(p);
   }
+  if (count === 0) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.style.margin = '4px';
+    p.textContent = outlinerMeshOnly ? 'メッシュを含むノードがありません' : 'ノードがありません';
+    frag.append(p);
+  }
   outlinerEl.append(frag);
 }
 
-function selectNode(name: string, isJoint: boolean) {
+function selectNode(name: string | null, isJoint: boolean) {
   state.selectedName = name;
   state.selectedIsJoint = isJoint;
-  deleteNodeBtn.disabled = false;
-  if (isJoint) {
-    if (!jointsVisibleInput.checked) {
-      jointsVisibleInput.checked = true;
-      viewer.setJointsVisible(true);
-    }
-    viewer.selectBoneByDocName(name);
-  } else {
-    viewer.selectBoneByDocName(null);
+  deleteNodeBtn.disabled = !name;
+  if (name && isJoint && !jointsVisibleInput.checked) {
+    jointsVisibleInput.checked = true;
+    viewer.setJointsVisible(true);
   }
+  viewer.selectByDocName(name);
   buildOutliner();
+  updateMorphPanel();
 }
 
-viewer.onBoneSelected = (threeName) => {
+viewer.onNodeSelected = (threeName, bone) => {
   if (threeName) {
     state.selectedName = sanitizedToDoc.get(threeName) ?? threeName;
-    state.selectedIsJoint = true;
+    state.selectedIsJoint = bone;
   } else {
     state.selectedName = null;
     state.selectedIsJoint = false;
   }
   deleteNodeBtn.disabled = !state.selectedName;
   buildOutliner();
+  updateMorphPanel();
+};
+
+viewer.onNodeTransformed = (threeName, local) => {
+  const docName = sanitizedToDoc.get(threeName) ?? threeName;
+  state.nodeTransforms.set(docName, local);
+  state.workingDirty = true;
+  updateDownloadState();
+  status(`移動を記録: ${docName} (出力に反映されます)`);
 };
 
 function toggleHidden(name: string) {
@@ -292,15 +354,45 @@ function toggleHidden(name: string) {
   buildOutliner();
 }
 
-async function rebuildWorking() {
-  if (!state.io || !state.originalDoc) return;
-  if (state.deletedNames.size === 0) {
+async function ensureWorking() {
+  if (!state.io || !state.originalDoc || !state.workingDirty) return;
+  if (!hasEdits()) {
     state.workingDoc = state.originalDoc;
     state.workingBytes = state.originalBytes;
-    return;
+  } else {
+    state.workingDoc = await buildWorkingDocument(
+      state.originalDoc,
+      state.deletedNames,
+      state.nodeTransforms,
+      state.deletedMorphs,
+    );
+    state.workingBytes = await toGLB(state.io, state.workingDoc);
   }
-  state.workingDoc = await buildWorkingDocument(state.originalDoc, state.deletedNames);
-  state.workingBytes = await toGLB(state.io, state.workingDoc);
+  state.workingDirty = false;
+}
+
+/** Rebuilds the working document (and reduction, if present), reloads the view. */
+async function applyEditsAndRefresh(msg: string) {
+  state.workingDirty = true;
+  try {
+    await withBusy('適用中…', async () => {
+      await ensureWorking();
+      if (state.reducedBytes) {
+        await runReduceInner(); // keep reduction in sync
+      }
+      const bytes =
+        state.view === 'reduced' && state.reducedBytes ? state.reducedBytes : state.workingBytes!;
+      await displayBytes(bytes, true);
+      updateStats();
+      updateDownloadState();
+      buildOutliner();
+      updateMorphPanel();
+      status(`${msg}\n編集後サイズ: ${formatBytes(state.workingBytes!.length)}`);
+    });
+  } catch (err) {
+    console.error(err);
+    status(`適用エラー: ${friendlyError(err)}`, true);
+  }
 }
 
 async function deleteSelected() {
@@ -316,25 +408,89 @@ async function deleteSelected() {
   state.selectedName = null;
   state.selectedIsJoint = false;
   deleteNodeBtn.disabled = true;
-  viewer.selectBoneByDocName(null);
+  viewer.selectByDocName(null);
+  await applyEditsAndRefresh(`削除: ${name}`);
+}
 
-  try {
-    await withBusy('ノードを削除中…', async () => {
-      await rebuildWorking();
-      if (state.reducedBytes) {
-        await runReduceInner(); // keep reduction in sync
-      }
-      const bytes = state.view === 'reduced' && state.reducedBytes ? state.reducedBytes : state.workingBytes!;
-      await displayBytes(bytes, true);
-      updateStats();
-      updateDownloadState();
-      buildOutliner();
-      status(`削除: ${name}`);
-    });
-  } catch (err) {
-    console.error(err);
-    status(`削除エラー: ${friendlyError(err)}`, true);
+// ---------- morph targets ----------
+
+function updateMorphPanel() {
+  morphList.innerHTML = '';
+  morphDeleteBtn.disabled = true;
+  morphDeleteAllBtn.disabled = true;
+  morphResetBtn.disabled = true;
+  const name = state.selectedName;
+  const doc = state.originalDoc;
+  const hint = (text: string) => {
+    morphList.innerHTML = `<p class="hint" style="margin:4px">${text}</p>`;
+  };
+  if (!doc || !name) {
+    hint('メッシュノードを選択すると表示されます');
+    return;
   }
+  const targets = listMorphTargets(doc, name);
+  if (!targets.length) {
+    hint('選択ノードにモーフターゲットはありません');
+    return;
+  }
+  const deleted = state.deletedMorphs.get(name) ?? new Set<number>();
+  for (const t of targets) {
+    const row = document.createElement('label');
+    row.className = 'onode';
+    row.title = t.name;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.idx = String(t.index);
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = t.name;
+    if (deleted.has(t.index)) {
+      cb.disabled = true;
+      row.style.opacity = '0.4';
+      nm.style.textDecoration = 'line-through';
+    }
+    row.append(cb, nm);
+    morphList.append(row);
+  }
+  morphDeleteBtn.disabled = false;
+  morphDeleteAllBtn.disabled = deleted.size >= targets.length;
+  morphResetBtn.disabled = deleted.size === 0;
+}
+
+function selectedMorphSet(): Set<number> {
+  const name = state.selectedName!;
+  let set = state.deletedMorphs.get(name);
+  if (!set) {
+    set = new Set();
+    state.deletedMorphs.set(name, set);
+  }
+  return set;
+}
+
+async function deleteCheckedMorphs() {
+  if (!state.selectedName || !state.originalDoc) return;
+  const checked = [...morphList.querySelectorAll<HTMLInputElement>('input:checked:not(:disabled)')];
+  if (!checked.length) {
+    status('削除するモーフターゲットにチェックを入れてください', true);
+    return;
+  }
+  const set = selectedMorphSet();
+  for (const cb of checked) set.add(Number(cb.dataset.idx));
+  await applyEditsAndRefresh(`モーフターゲットを ${checked.length} 件削除: ${state.selectedName}`);
+}
+
+async function deleteAllMorphs() {
+  if (!state.selectedName || !state.originalDoc) return;
+  const targets = listMorphTargets(state.originalDoc, state.selectedName);
+  const set = selectedMorphSet();
+  for (const t of targets) set.add(t.index);
+  await applyEditsAndRefresh(`モーフターゲットを全て削除 (${targets.length} 件): ${state.selectedName}`);
+}
+
+async function resetMorphs() {
+  if (!state.selectedName) return;
+  state.deletedMorphs.delete(state.selectedName);
+  await applyEditsAndRefresh(`モーフターゲットの削除を取り消し: ${state.selectedName}`);
 }
 
 // ---------- model loading ----------
@@ -349,7 +505,7 @@ async function displayBytes(bytes: Uint8Array, keepCamera: boolean) {
   poseAxis.disabled = !info.skinned || playing;
   resetPoseBtn.disabled = !info.skinned;
   $<HTMLParagraphElement>('poseHint').textContent = info.skinned
-    ? 'スライダーで全ボーンに一定回転。ジョイント表示を ON にすると、球をクリック→ギズモで個別に回転できます (ダウンロードには反映されません)。'
+    ? 'スライダーで全ボーンに一定回転。ジョイント表示を ON にすると、球をクリック→ギズモで個別に回転できます (ジョイントのポーズはダウンロードに反映されません)。'
     : 'スキンメッシュを含むモデルを読み込むと有効になります。';
 
   // Animation clips
@@ -371,10 +527,8 @@ async function displayBytes(bytes: Uint8Array, keepCamera: boolean) {
   } else {
     viewer.setPose(Number(poseAmount.value) / 100, poseAxis.value as PoseAxis);
   }
-  // Restore outliner selection of a joint (gizmo)
-  if (state.selectedName && state.selectedIsJoint) {
-    viewer.selectBoneByDocName(state.selectedName);
-  }
+  // Restore selection (gizmo)
+  if (state.selectedName) viewer.selectByDocName(state.selectedName);
 }
 
 async function loadModel(files: File[]) {
@@ -389,20 +543,35 @@ async function loadModel(files: File[]) {
       state.workingDoc = doc;
       state.workingBytes = bytes;
       state.name = name;
+      state.inputSize = files.reduce((sum, f) => sum + f.size, 0);
       state.reducedBytes = null;
       reducedDoc = null;
       state.view = 'original';
       state.deletedNames.clear();
       state.hiddenNames.clear();
+      state.nodeTransforms.clear();
+      state.deletedMorphs.clear();
+      state.workingDirty = false;
       state.selectedName = null;
       state.selectedIsJoint = false;
-      collapsed.clear();
       deleteNodeBtn.disabled = true;
       clipSelect.value = '';
 
+      // Collapse deep trees by default so meshes stay visible.
+      collapsed.clear();
+      if (doc.getRoot().listNodes().length > 60) {
+        const walk = (node: DocNode, depth: number) => {
+          if (depth >= 1 && node.listChildren().length) collapsed.add(node.getName());
+          for (const c of node.listChildren()) walk(c as DocNode, depth + 1);
+        };
+        for (const s of doc.getRoot().listScenes()) {
+          for (const n of s.listChildren()) walk(n as DocNode, 0);
+        }
+      }
+
       await displayBytes(bytes, false);
 
-      fileName.textContent = `${name} (${formatBytes(bytes.length)})`;
+      fileName.textContent = `${name} (${formatBytes(state.inputSize)})`;
       reduceBtn.disabled = false;
       showOriginalBtn.disabled = true;
       showReducedBtn.disabled = true;
@@ -411,6 +580,7 @@ async function loadModel(files: File[]) {
       updateStats();
       updateDownloadState();
       buildOutliner();
+      updateMorphPanel();
 
       const s = getStats(doc);
       status(
@@ -444,12 +614,16 @@ async function handleFiles(files: File[]) {
 // ---------- reduction ----------
 
 async function runReduceInner() {
-  if (!state.workingDoc || !state.io) return;
+  if (!state.io) return;
+  await ensureWorking();
+  if (!state.workingDoc) return;
   const opts = {
     ratio: Number(ratioInput.value) / 100,
     error: errorFromSlider(Number(errorInput.value)),
     lockBorder: lockBorder.checked,
     weldDistance: Math.max(0, Number(weldTol.value) || 0),
+    quantize: quantizeInput.checked,
+    compress: compressInput.checked,
   };
   const doc = await reduceDocument(state.workingDoc, opts);
   const bytes = await toGLB(state.io, doc);
@@ -458,7 +632,7 @@ async function runReduceInner() {
 }
 
 async function runReduce() {
-  if (!state.workingDoc || !state.io) return;
+  if (!state.originalDoc || !state.io) return;
   try {
     await withBusy('リダクション中…', async () => {
       await runReduceInner();
@@ -476,7 +650,8 @@ async function runReduce() {
       const after = getStats(reducedDoc!);
       status(
         `リダクション完了\n三角形: ${before.triangles.toLocaleString()} → ${after.triangles.toLocaleString()}` +
-          `\n頂点: ${before.vertices.toLocaleString()} → ${after.vertices.toLocaleString()}`,
+          `\n頂点: ${before.vertices.toLocaleString()} → ${after.vertices.toLocaleString()}` +
+          `\n出力サイズ: ${formatBytes(state.reducedBytes!.length)}`,
       );
     });
   } catch (err) {
@@ -486,8 +661,10 @@ async function runReduce() {
 }
 
 async function switchView(view: 'original' | 'reduced') {
+  if (state.view === view) return;
+  if (view === 'original') await ensureWorking();
   const bytes = view === 'original' ? state.workingBytes : state.reducedBytes;
-  if (!bytes || state.view === view) return;
+  if (!bytes) return;
   state.view = view;
   showOriginalBtn.classList.toggle('active', view === 'original');
   showReducedBtn.classList.toggle('active', view === 'reduced');
@@ -497,9 +674,15 @@ async function switchView(view: 'original' | 'reduced') {
   status(view === 'original' ? '表示: 元モデル' : '表示: 削減後モデル');
 }
 
-function download() {
+async function download() {
   const reduced = state.view === 'reduced' && state.reducedBytes;
-  const bytes = reduced ? state.reducedBytes! : state.workingBytes;
+  let bytes: Uint8Array | null;
+  if (reduced) {
+    bytes = state.reducedBytes!;
+  } else {
+    await ensureWorking();
+    bytes = state.workingBytes;
+  }
   if (!bytes) return;
   const suffix = reduced ? '_reduced' : '_edit';
   const buf = bytes.slice().buffer;
@@ -579,6 +762,18 @@ for (const [btn, mode] of wireButtons) {
   });
 }
 
+// Gizmo mode
+const gizmoButtons: [HTMLButtonElement, GizmoMode][] = [
+  [gizmoMove, 'translate'],
+  [gizmoRotate, 'rotate'],
+];
+for (const [btn, mode] of gizmoButtons) {
+  btn.addEventListener('click', () => {
+    for (const [b] of gizmoButtons) b.classList.toggle('active', b === btn);
+    viewer.setGizmoMode(mode);
+  });
+}
+
 jointsVisibleInput.addEventListener('change', () => {
   viewer.setJointsVisible(jointsVisibleInput.checked);
   if (!jointsVisibleInput.checked && state.selectedIsJoint) {
@@ -589,7 +784,24 @@ jointsVisibleInput.addEventListener('change', () => {
   }
 });
 
+// Outliner filter
+outlinerAllBtn.addEventListener('click', () => {
+  outlinerMeshOnly = false;
+  outlinerAllBtn.classList.add('active');
+  outlinerMeshBtn.classList.remove('active');
+  buildOutliner();
+});
+outlinerMeshBtn.addEventListener('click', () => {
+  outlinerMeshOnly = true;
+  outlinerMeshBtn.classList.add('active');
+  outlinerAllBtn.classList.remove('active');
+  buildOutliner();
+});
+
 deleteNodeBtn.addEventListener('click', deleteSelected);
+morphDeleteBtn.addEventListener('click', deleteCheckedMorphs);
+morphDeleteAllBtn.addEventListener('click', deleteAllMorphs);
+morphResetBtn.addEventListener('click', resetMorphs);
 
 ratioInput.addEventListener('input', () => (ratioVal.textContent = `${ratioInput.value}%`));
 errorInput.value = '50';
@@ -649,4 +861,8 @@ for (const el of [viewport, dropzone]) {
 document.addEventListener('dragover', (e) => e.preventDefault());
 document.addEventListener('drop', (e) => e.preventDefault());
 
-status('GLB / glTF ファイルをドロップしてください');
+status(
+  'GLB / glTF ファイルをドロップしてください\n' +
+    '操作 (Maya風): Alt+ドラッグ 回転 / 中ドラッグ パン / Alt+右 ズーム / ホイール ズーム\n' +
+    'クリック: 選択 / 空クリック: 選択解除 / F: 選択にフォーカス',
+);

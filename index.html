@@ -127,7 +127,7 @@
     }
     .hint { color: var(--muted); font-size: 11px; margin: 4px 0 0; line-height: 1.5; }
     .outliner {
-      max-height: 240px;
+      max-height: 300px;
       overflow: auto;
       background: #1a1e24;
       border: 1px solid var(--border);
@@ -139,10 +139,13 @@
       display: flex;
       align-items: center;
       gap: 4px;
-      padding: 1px 4px;
+      padding: 1px 6px 1px 4px;
       border-radius: 4px;
       cursor: pointer;
       white-space: nowrap;
+      width: max-content;
+      min-width: 100%;
+      box-sizing: border-box;
     }
     .onode:hover { background: #2c323b; }
     .onode.selected { background: #2b4a6e; }
@@ -191,20 +194,51 @@
           <button id="wireBoth">重ね</button>
         </div>
       </div>
+      <div class="row">
+        <label>ギズモ</label>
+        <div class="seg" style="flex:1">
+          <button id="gizmoMove">移動</button>
+          <button id="gizmoRotate" class="active">回転</button>
+        </div>
+      </div>
       <div class="checkrow">
         <input id="jointsVisible" type="checkbox" />
         <label for="jointsVisible">ジョイント表示 / 操作</label>
       </div>
-      <p class="hint">ジョイント表示中は、ビューポートの球をクリック→ギズモで回転できます (ダウンロードには反映されません)。</p>
+      <p class="hint">
+        操作 (Maya風): Alt+ドラッグ 回転 / 中ドラッグ パン / Alt+右 ズーム / F 選択にフォーカス。<br />
+        クリックでメッシュやジョイント球を選択、空クリックで解除。
+        メッシュの移動/回転は出力に反映されます。ジョイントのポーズは反映されません。
+      </p>
     </section>
 
     <section>
       <h2>アウトライナー</h2>
+      <div class="row">
+        <label>表示対象</label>
+        <div class="seg" style="flex:1">
+          <button id="outlinerAll" class="active">全て</button>
+          <button id="outlinerMesh">メッシュ</button>
+        </div>
+      </div>
       <div id="outliner" class="outliner"><p class="hint" style="margin:4px">モデル未読み込み</p></div>
       <div class="row" style="margin-top:8px">
         <button id="deleteNodeBtn" class="primary" disabled>選択ノードを削除</button>
       </div>
       <p class="hint">👁 は表示のみの切替 (出力に影響なし)。削除はダウンロードする GLB からも取り除かれます。</p>
+    </section>
+
+    <section>
+      <h2>モーフターゲット</h2>
+      <div id="morphList" class="outliner" style="max-height:180px">
+        <p class="hint" style="margin:4px">メッシュノードを選択すると表示されます</p>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="morphDeleteBtn" class="primary" disabled style="flex:1">選択を削除</button>
+        <button id="morphDeleteAllBtn" disabled>全て削除</button>
+        <button id="morphResetBtn" disabled>戻す</button>
+      </div>
+      <p class="hint">削除はダウンロードする GLB に反映されます (デフォルト weights と weights アニメーションも更新)。ブレンドシェイプが多いモデルはここで大幅に軽くなります。</p>
     </section>
 
     <section>
@@ -228,6 +262,14 @@
         <input id="weldTol" type="number" min="0" step="0.0001" value="0" />
       </div>
       <p class="hint">マージ距離 &gt; 0 で、指定距離以内の頂点を位置ベースで強制マージしてから削減します (シーム破壊の可能性あり)。0 なら完全一致の頂点のみマージ。</p>
+      <div class="checkrow">
+        <input id="quantizeOut" type="checkbox" />
+        <label for="quantizeOut">量子化して出力 (KHR_mesh_quantization)</label>
+      </div>
+      <div class="checkrow">
+        <input id="compressOut" type="checkbox" />
+        <label for="compressOut">meshopt 圧縮 (EXT_meshopt_compression)</label>
+      </div>
       <div class="row" style="margin-top:10px">
         <button id="reduceBtn" class="primary" disabled>リダクション実行</button>
       </div>
