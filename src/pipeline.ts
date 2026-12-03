@@ -166,6 +166,110 @@ export function ensureUniqueNodeNames(doc: Document) {
   });
 }
 
+export interface SplitRecord {
+  parent: string;
+  children: string[];
+  meshName: string;
+  meshExtras: Record<string, unknown>;
+  meshWeights: number[];
+}
+
+/**
+ * Splits every multi-primitive mesh into one child node per primitive, so each
+ * part (usually one per material) can be selected, hidden or deleted on its
+ * own — the same granularity Maya shows after import. Returns what was split
+ * so the export can put the parts back into a single mesh.
+ */
+export function splitPrimitives(doc: Document): SplitRecord[] {
+  const root = doc.getRoot();
+  const weightAnimated = new Set<Node>();
+  for (const anim of root.listAnimations()) {
+    for (const ch of anim.listChannels()) {
+      const n = ch.getTargetNode();
+      if (n && ch.getTargetPath() === 'weights') weightAnimated.add(n);
+    }
+  }
+  const users = new Map<unknown, number>();
+  for (const node of root.listNodes()) {
+    const m = node.getMesh();
+    if (m) users.set(m, (users.get(m) ?? 0) + 1);
+  }
+
+  const done: { parent: Node; kids: Node[]; rec: Omit<SplitRecord, 'parent' | 'children'> }[] = [];
+  for (const node of [...root.listNodes()]) {
+    const mesh = node.getMesh();
+    if (!mesh || weightAnimated.has(node) || users.get(mesh) !== 1) continue;
+    const prims = mesh.listPrimitives();
+    if (prims.length < 2) continue;
+    const skin = node.getSkin();
+    const base = mesh.getName() || node.getName() || 'mesh';
+    const extras = { ...(mesh.getExtras() ?? {}) };
+    const weights = mesh.getWeights();
+    const kids: Node[] = [];
+    prims.forEach((prim, i) => {
+      mesh.removePrimitive(prim);
+      const mat = prim.getMaterial()?.getName();
+      const name = `${base}_${String(i).padStart(2, '0')}${mat ? `_${mat}` : ''}`;
+      const part = doc.createMesh(name).addPrimitive(prim).setExtras({ ...extras }).setWeights([...weights]);
+      const kid = doc.createNode(name).setMesh(part).setSkin(skin).setWeights([...node.getWeights()]);
+      node.addChild(kid);
+      kids.push(kid);
+    });
+    node.setMesh(null);
+    node.setSkin(null);
+    mesh.dispose();
+    done.push({ parent: node, kids, rec: { meshName: base, meshExtras: extras, meshWeights: [...weights] } });
+  }
+  ensureUniqueNodeNames(doc);
+  return done.map((d) => ({
+    parent: d.parent.getName(),
+    children: d.kids.map((k) => k.getName()),
+    ...d.rec,
+  }));
+}
+
+/**
+ * Clones the document and puts split parts back into one mesh per original
+ * node, so the exported file keeps the structure of the input. Parts that were
+ * moved (unskinned) or whose morph-target counts no longer match stay separate.
+ */
+export function mergeSplitMeshes(src: Document, records: SplitRecord[]): Document {
+  const doc = cloneDocument(src);
+  const byName = new Map(doc.getRoot().listNodes().map((n) => [n.getName(), n]));
+  const identity = (n: Node) =>
+    n.getTranslation().every((v) => v === 0) &&
+    n.getScale().every((v) => v === 1) &&
+    n.getRotation().every((v, i) => v === (i === 3 ? 1 : 0));
+  for (const rec of records) {
+    const parent = byName.get(rec.parent);
+    if (!parent || parent.isDisposed() || parent.getMesh()) continue;
+    const kids = rec.children
+      .map((c) => byName.get(c))
+      .filter((k): k is Node => !!k && !k.isDisposed() && !!k.getMesh())
+      .filter((k) => k.getParentNode() === parent && (!!k.getSkin() || identity(k)));
+    if (!kids.length) continue;
+    const prims = kids.flatMap((k) => k.getMesh()!.listPrimitives());
+    const targetCounts = new Set(prims.map((p) => p.listTargets().length));
+    const skins = new Set(kids.map((k) => k.getSkin()));
+    if (targetCounts.size !== 1 || skins.size !== 1) continue;
+    const mesh = doc.createMesh(rec.meshName).setExtras({ ...kids[0].getMesh()!.getExtras() });
+    mesh.setWeights([...kids[0].getMesh()!.getWeights()]);
+    const skin = kids[0].getSkin();
+    const nodeWeights = [...kids[0].getWeights()];
+    for (const kid of kids) {
+      const part = kid.getMesh()!;
+      for (const prim of part.listPrimitives()) {
+        part.removePrimitive(prim);
+        mesh.addPrimitive(prim);
+      }
+      kid.dispose();
+      part.dispose();
+    }
+    parent.setMesh(mesh).setSkin(skin).setWeights(nodeWeights);
+  }
+  return doc;
+}
+
 /**
  * Returns an error message if deleting the named node would break skinning
  * (its subtree contains joints used by a skinned mesh outside the subtree).

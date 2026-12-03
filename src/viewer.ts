@@ -30,6 +30,17 @@ interface RestTransform {
 }
 
 const WIRE_NAME = '__wire__';
+const SEL_NAME = '__sel__';
+const isOverlay = (o: THREE.Object3D) => o.name === WIRE_NAME || o.name === SEL_NAME;
+
+/** True while the user is typing in a text-like field (shortcuts must not fire). */
+export function isTyping(): boolean {
+  const el = document.activeElement as HTMLInputElement | null;
+  if (!el) return false;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+  if (el.tagName !== 'INPUT') return false;
+  return !['range', 'checkbox', 'radio', 'button', 'file'].includes(el.type);
+}
 
 const sanitize = (name: string) => THREE.PropertyBinding.sanitizeNodeName(name);
 
@@ -100,6 +111,14 @@ export class Viewer {
   private tcontrols: TransformControls;
   private selectedObj: THREE.Object3D | null = null;
   private boxHelper: THREE.BoxHelper | null = null;
+  private selMat = new THREE.MeshBasicMaterial({
+    wireframe: true,
+    color: 0x5fffd0,
+    transparent: true,
+    opacity: 0.6,
+    depthWrite: false,
+  });
+  private selOverlays: THREE.Object3D[] = [];
   private gizmoMode: GizmoMode = 'rotate';
   private raycaster = new THREE.Raycaster();
   private tcDragging = false;
@@ -147,12 +166,17 @@ export class Viewer {
       RIGHT: THREE.MOUSE.DOLLY,
     };
     window.addEventListener('keydown', (e) => {
-      if (e.key.toLowerCase() === 'f' && !e.repeat) {
-        const t = document.activeElement?.tagName;
-        if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return;
-        this.frameSelection();
-      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || isTyping()) return;
+      const k = e.key.toLowerCase();
+      if (k === 'f') this.frameSelection();
+      else if (k === 'a') this.frameAll();
     });
+    // Alt is the navigation modifier: keep the browser from focusing its menu bar.
+    const swallowAlt = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') e.preventDefault();
+    };
+    window.addEventListener('keydown', swallowAlt);
+    window.addEventListener('keyup', swallowAlt);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -221,11 +245,16 @@ export class Viewer {
     });
   }
 
+  /** Frame the whole model — Maya's A. */
+  frameAll() {
+    this.frameSelection(true);
+  }
+
   /** Frame the selected node (or the whole model) in view — Maya's F. */
-  frameSelection() {
+  frameSelection(all = false) {
     if (!this.modelRoot) return;
     let box: THREE.Box3 | null = null;
-    const obj = this.selectedObj;
+    const obj = all ? null : this.selectedObj;
     if (obj) {
       if (isBone(obj)) {
         const p = new THREE.Vector3().setFromMatrixPosition(obj.matrixWorld);
@@ -262,7 +291,13 @@ export class Viewer {
           false,
         )[0]
       : undefined;
-    const meshHit = this.raycaster.intersectObject(this.modelRoot, true)[0];
+    const shown = (o: THREE.Object3D | null) => {
+      for (; o; o = o.parent) if (!o.visible) return false;
+      return true;
+    };
+    const meshHit = this.raycaster
+      .intersectObject(this.modelRoot, true)
+      .find((h) => shown(h.object));
 
     // Prefer the joint sphere unless a mesh surface is clearly in front of it.
     const markerSlack = this.modelRadius * 0.08;
@@ -295,12 +330,28 @@ export class Viewer {
       this.boxHelper.dispose();
       this.boxHelper = null;
     }
+    for (const o of this.selOverlays) o.parent?.remove(o);
+    this.selOverlays = [];
     if (obj) {
       this.tcontrols.attach(obj);
       this.tcontrols.setMode(this.gizmoMode);
       if (!bone) {
-        this.boxHelper = new THREE.BoxHelper(obj, 0xffc83c);
-        this.scene.add(this.boxHelper);
+        // Maya-like highlight: wireframe over every mesh of the selected node.
+        const meshes: THREE.Mesh[] = [];
+        obj.traverse((o) => {
+          const m = o as THREE.Mesh;
+          if (m.isMesh && !isOverlay(m)) meshes.push(m);
+        });
+        for (const mesh of meshes) {
+          const overlay = this.makeOverlay(mesh, this.selMat, SEL_NAME);
+          overlay.renderOrder = 998;
+          mesh.add(overlay);
+          this.selOverlays.push(overlay);
+        }
+        if (!meshes.length) {
+          this.boxHelper = new THREE.BoxHelper(obj, 0xffc83c);
+          this.scene.add(this.boxHelper);
+        }
       }
     } else {
       this.tcontrols.detach();
@@ -318,6 +369,38 @@ export class Viewer {
     const fromBones = this.bones.find((b) => b.bone.name === name)?.bone;
     const obj = fromBones ?? this.modelRoot.getObjectByName(name) ?? null;
     this.selectObject(obj, false);
+  }
+
+  private makeOverlay(mesh: THREE.Mesh, mat: THREE.Material, name: string): THREE.Mesh {
+    let overlay: THREE.Mesh;
+    if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) {
+      const sm = mesh as THREE.SkinnedMesh;
+      const o = new THREE.SkinnedMesh(sm.geometry, mat);
+      o.bind(sm.skeleton, sm.bindMatrix);
+      overlay = o;
+    } else {
+      overlay = new THREE.Mesh(mesh.geometry, mat);
+    }
+    if (mesh.morphTargetInfluences) overlay.morphTargetInfluences = mesh.morphTargetInfluences;
+    overlay.name = name;
+    overlay.frustumCulled = false;
+    overlay.raycast = () => {};
+    return overlay;
+  }
+
+  /** Set a node's local transform (undo/redo of gizmo edits). */
+  setLocalTRSByDocName(docName: string, trs: LocalTRS) {
+    const obj = this.modelRoot?.getObjectByName(sanitize(docName));
+    if (!obj) return;
+    obj.position.fromArray(trs.position);
+    obj.quaternion.fromArray(trs.quaternion);
+    obj.scale.fromArray(trs.scale);
+    const rest = this.restTransforms.find((t) => t.obj === obj);
+    if (rest) {
+      rest.position.copy(obj.position);
+      rest.quaternion.copy(obj.quaternion);
+      rest.scale.copy(obj.scale);
+    }
   }
 
   setGizmoMode(mode: GizmoMode) {
@@ -398,7 +481,7 @@ export class Viewer {
       this.scene.remove(this.modelRoot);
       this.modelRoot.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
-        if (mesh.isMesh && mesh.name !== WIRE_NAME) {
+        if (mesh.isMesh && !isOverlay(mesh)) {
           mesh.geometry.dispose();
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           for (const m of mats) {
@@ -478,7 +561,7 @@ export class Viewer {
     const toAdd: { parent: THREE.Mesh; overlay: THREE.Mesh }[] = [];
     this.modelRoot.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh || mesh.name === WIRE_NAME) return;
+      if (!mesh.isMesh || isOverlay(mesh)) return;
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const m of mats) {
         const mm = m as THREE.MeshStandardMaterial;
@@ -490,17 +573,7 @@ export class Viewer {
       }
       let overlay = mesh.children.find((c) => c.name === WIRE_NAME) as THREE.Mesh | undefined;
       if (both && !overlay) {
-        if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) {
-          const sm = mesh as THREE.SkinnedMesh;
-          const o = new THREE.SkinnedMesh(sm.geometry, this.wireMat);
-          o.bind(sm.skeleton, sm.bindMatrix);
-          overlay = o;
-        } else {
-          overlay = new THREE.Mesh(mesh.geometry, this.wireMat);
-        }
-        overlay.name = WIRE_NAME;
-        overlay.frustumCulled = false;
-        overlay.raycast = () => {};
+        overlay = this.makeOverlay(mesh, this.wireMat, WIRE_NAME);
         toAdd.push({ parent: mesh, overlay });
       }
       if (overlay) overlay.visible = both;

@@ -172,6 +172,14 @@
       </div>
       <input id="fileInput" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,.hdr" style="display:none" />
       <p class="hint" id="fileName">ファイル未読み込み</p>
+      <div class="checkrow">
+        <input id="splitOnLoad" type="checkbox" checked />
+        <label for="splitOnLoad">読み込み時にメッシュを部品 (マテリアル) ごとに分ける</label>
+      </div>
+      <div class="row">
+        <button id="undoBtn" disabled style="flex:1" title="元に戻す (Ctrl+Z)">↶ 元に戻す</button>
+        <button id="redoBtn" disabled style="flex:1" title="やり直し (Ctrl+Y)">↷ やり直し</button>
+      </div>
     </section>
 
     <section>
@@ -206,7 +214,9 @@
         <label for="jointsVisible">ジョイント表示 / 操作</label>
       </div>
       <p class="hint">
-        操作 (Maya風): Alt+ドラッグ 回転 / 中ドラッグ パン / Alt+右 ズーム / F 選択にフォーカス。<br />
+        操作 (Maya風): Alt+左 回転 / Alt+中 パン / Alt+右 ズーム / ホイール ズーム。<br />
+        キー: F 選択にフィット / A 全体 / W 移動 / E 回転 / 4 ワイヤー / 5 シェード / 6 重ね /
+        H 表示切替 / Delete 削除 / Ctrl+Z (Z) 元に戻す / Ctrl+Y (Shift+Z) やり直し。<br />
         クリックでメッシュやジョイント球を選択、空クリックで解除。
         メッシュの移動/回転は出力に反映されます。ジョイントのポーズは反映されません。
       </p>
@@ -279,6 +289,10 @@
           <button id="showOriginal" class="active" disabled>元</button>
           <button id="showReduced" disabled>削減後</button>
         </div>
+      </div>
+      <div class="checkrow">
+        <input id="keepSplit" type="checkbox" />
+        <label for="keepSplit">分けたメッシュのまま出力 (OFF: 元の 1 メッシュに戻す)</label>
       </div>
       <div class="row" style="margin-top:8px">
         <button id="downloadBtn" class="primary" disabled>GLB をダウンロード</button>

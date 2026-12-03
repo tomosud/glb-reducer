@@ -1,6 +1,6 @@
 import type { Document, WebIO } from '@gltf-transform/core';
 import { PropertyBinding } from 'three';
-import { Viewer, type GizmoMode, type PoseAxis, type WireMode } from './viewer';
+import { Viewer, isTyping, type GizmoMode, type PoseAxis, type WireMode } from './viewer';
 import {
   buildWorkingDocument,
   type NodeTRS,
@@ -10,6 +10,9 @@ import {
   formatBytes,
   getStats,
   listMorphTargets,
+  mergeSplitMeshes,
+  splitPrimitives,
+  type SplitRecord,
   readModelFiles,
   reduceDocument,
   toGLB,
@@ -49,6 +52,10 @@ const outlinerEl = $<HTMLDivElement>('outliner');
 const outlinerAllBtn = $<HTMLButtonElement>('outlinerAll');
 const outlinerMeshBtn = $<HTMLButtonElement>('outlinerMesh');
 const deleteNodeBtn = $<HTMLButtonElement>('deleteNodeBtn');
+const undoBtn = $<HTMLButtonElement>('undoBtn');
+const redoBtn = $<HTMLButtonElement>('redoBtn');
+const splitInput = $<HTMLInputElement>('splitOnLoad');
+const keepSplitInput = $<HTMLInputElement>('keepSplit');
 
 const morphList = $<HTMLDivElement>('morphList');
 const morphDeleteBtn = $<HTMLButtonElement>('morphDeleteBtn');
@@ -122,6 +129,8 @@ let reducedDoc: Document | null = null;
 const collapsed = new Set<string>();
 let sanitizedToDoc = new Map<string, string>();
 let outlinerMeshOnly = false;
+let splitRecords: SplitRecord[] = [];
+let busy = false;
 
 const viewer = new Viewer(canvas);
 
@@ -133,13 +142,18 @@ function status(msg: string, isError = false) {
 }
 
 async function withBusy<T>(msg: string, fn: () => Promise<T>): Promise<T> {
+  const outer = !busy;
+  busy = true;
   busyEl.textContent = msg;
   busyEl.classList.add('show');
   await new Promise((r) => setTimeout(r, 30)); // let the overlay paint
   try {
     return await fn();
   } finally {
-    busyEl.classList.remove('show');
+    if (outer) {
+      busy = false;
+      busyEl.classList.remove('show');
+    }
   }
 }
 
@@ -192,6 +206,115 @@ function updateDownloadState() {
   const reducedShown = state.view === 'reduced' && !!state.reducedBytes;
   const editedOriginal = state.view === 'original' && hasEdits() && !!state.workingDoc;
   downloadBtn.disabled = !(reducedShown || editedOriginal);
+}
+
+// ---------- undo / redo ----------
+
+interface Snapshot {
+  deleted: string[];
+  hidden: string[];
+  transforms: [string, NodeTRS][];
+  morphs: [string, number[]][];
+}
+
+const undoStack: { snap: Snapshot; label: string }[] = [];
+const redoStack: { snap: Snapshot; label: string }[] = [];
+
+function snapshot(): Snapshot {
+  return {
+    deleted: [...state.deletedNames].sort(),
+    hidden: [...state.hiddenNames].sort(),
+    transforms: [...state.nodeTransforms].sort((a, b) => a[0].localeCompare(b[0])),
+    morphs: [...state.deletedMorphs]
+      .map(([k, v]) => [k, [...v].sort((a, b) => a - b)] as [string, number[]])
+      .filter(([, v]) => v.length)
+      .sort((a, b) => a[0].localeCompare(b[0])),
+  };
+}
+
+function updateUndoButtons() {
+  undoBtn.disabled = undoStack.length === 0;
+  redoBtn.disabled = redoStack.length === 0;
+  undoBtn.title = undoStack.length ? `元に戻す: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)` : '元に戻す (Ctrl+Z)';
+  redoBtn.title = redoStack.length ? `やり直し: ${redoStack[redoStack.length - 1].label} (Ctrl+Y)` : 'やり直し (Ctrl+Y)';
+}
+
+/** Call BEFORE changing the edit state. */
+function pushHistory(label: string) {
+  undoStack.push({ snap: snapshot(), label });
+  if (undoStack.length > 200) undoStack.shift();
+  redoStack.length = 0;
+  updateUndoButtons();
+}
+
+function originalTRS(name: string): NodeTRS | null {
+  const node = state.originalDoc?.getRoot().listNodes().find((n) => n.getName() === name);
+  if (!node) return null;
+  return {
+    position: [...node.getTranslation()] as NodeTRS['position'],
+    quaternion: [...node.getRotation()] as NodeTRS['quaternion'],
+    scale: [...node.getScale()] as NodeTRS['scale'],
+  };
+}
+
+async function restoreSnapshot(target: Snapshot, msg: string) {
+  const cur = snapshot();
+  const docChanged =
+    JSON.stringify([cur.deleted, cur.morphs]) !== JSON.stringify([target.deleted, target.morphs]);
+  const curT = new Map(cur.transforms);
+  const newT = new Map(target.transforms);
+  let transformsChanged = false;
+  for (const name of new Set([...curT.keys(), ...newT.keys()])) {
+    if (JSON.stringify(curT.get(name)) === JSON.stringify(newT.get(name))) continue;
+    transformsChanged = true;
+    const trs = newT.get(name) ?? originalTRS(name);
+    if (trs) viewer.setLocalTRSByDocName(name, trs);
+  }
+  const hiddenBefore = new Set(cur.hidden);
+  const hiddenAfter = new Set(target.hidden);
+
+  state.deletedNames = new Set(target.deleted);
+  state.hiddenNames = hiddenAfter;
+  state.nodeTransforms = newT;
+  state.deletedMorphs = new Map(target.morphs.map(([k, v]) => [k, new Set(v)]));
+  if (state.selectedName && state.deletedNames.has(state.selectedName)) {
+    state.selectedName = null;
+    state.selectedIsJoint = false;
+    deleteNodeBtn.disabled = true;
+    viewer.selectByDocName(null);
+  }
+  updateUndoButtons();
+
+  if (docChanged) {
+    await applyEditsAndRefresh(msg);
+    return;
+  }
+  for (const name of new Set([...hiddenBefore, ...hiddenAfter])) {
+    if (hiddenBefore.has(name) !== hiddenAfter.has(name)) {
+      viewer.setVisibleByDocName(name, !hiddenAfter.has(name));
+    }
+  }
+  if (transformsChanged) state.workingDirty = true;
+  updateDownloadState();
+  buildOutliner();
+  updateMorphPanel();
+  status(msg);
+}
+
+async function undo() {
+  if (busy) return;
+  const entry = undoStack.pop();
+  if (!entry) return;
+  redoStack.push({ snap: snapshot(), label: entry.label });
+  await restoreSnapshot(entry.snap, `元に戻しました: ${entry.label}`);
+}
+
+async function redo() {
+  if (busy) return;
+  const entry = redoStack.pop();
+  if (!entry) return;
+  undoStack.push({ snap: snapshot(), label: entry.label });
+  await restoreSnapshot(entry.snap, `やり直しました: ${entry.label}`);
 }
 
 // ---------- outliner ----------
@@ -337,6 +460,7 @@ viewer.onNodeSelected = (threeName, bone) => {
 
 viewer.onNodeTransformed = (threeName, local) => {
   const docName = sanitizedToDoc.get(threeName) ?? threeName;
+  pushHistory(`移動/回転 ${docName}`);
   state.nodeTransforms.set(docName, local);
   state.workingDirty = true;
   updateDownloadState();
@@ -344,6 +468,7 @@ viewer.onNodeTransformed = (threeName, local) => {
 };
 
 function toggleHidden(name: string) {
+  pushHistory(`表示切替 ${name}`);
   if (state.hiddenNames.has(name)) {
     state.hiddenNames.delete(name);
     viewer.setVisibleByDocName(name, true);
@@ -403,6 +528,7 @@ async function deleteSelected() {
     return;
   }
   const name = state.selectedName;
+  pushHistory(`削除 ${name}`);
   state.deletedNames.add(name);
   state.hiddenNames.delete(name);
   state.selectedName = null;
@@ -474,6 +600,7 @@ async function deleteCheckedMorphs() {
     status('削除するモーフターゲットにチェックを入れてください', true);
     return;
   }
+  pushHistory(`モーフ削除 ${state.selectedName}`);
   const set = selectedMorphSet();
   for (const cb of checked) set.add(Number(cb.dataset.idx));
   await applyEditsAndRefresh(`モーフターゲットを ${checked.length} 件削除: ${state.selectedName}`);
@@ -482,6 +609,7 @@ async function deleteCheckedMorphs() {
 async function deleteAllMorphs() {
   if (!state.selectedName || !state.originalDoc) return;
   const targets = listMorphTargets(state.originalDoc, state.selectedName);
+  pushHistory(`モーフ全削除 ${state.selectedName}`);
   const set = selectedMorphSet();
   for (const t of targets) set.add(t.index);
   await applyEditsAndRefresh(`モーフターゲットを全て削除 (${targets.length} 件): ${state.selectedName}`);
@@ -489,6 +617,7 @@ async function deleteAllMorphs() {
 
 async function resetMorphs() {
   if (!state.selectedName) return;
+  pushHistory(`モーフ削除の取り消し ${state.selectedName}`);
   state.deletedMorphs.delete(state.selectedName);
   await applyEditsAndRefresh(`モーフターゲットの削除を取り消し: ${state.selectedName}`);
 }
@@ -537,6 +666,10 @@ async function loadModel(files: File[]) {
       if (!state.io) state.io = await createIO();
       const { doc, name } = await readModelFiles(state.io, files);
       ensureUniqueNodeNames(doc);
+      splitRecords = splitInput.checked ? splitPrimitives(doc) : [];
+      undoStack.length = 0;
+      redoStack.length = 0;
+      updateUndoButtons();
       const bytes = await toGLB(state.io, doc);
       state.originalDoc = doc;
       state.originalBytes = bytes;
@@ -585,6 +718,9 @@ async function loadModel(files: File[]) {
       const s = getStats(doc);
       status(
         `読み込み完了: ${name}\n三角形 ${s.triangles.toLocaleString()} / 頂点 ${s.vertices.toLocaleString()}` +
+          (splitRecords.length
+            ? `\nメッシュを部品ごとに分けました (${splitRecords.reduce((n, r) => n + r.children.length, 0)} 個)`
+            : '') +
           (state.skinned ? '\nスキンメッシュ検出 → ポーズテスト有効' : ''),
       );
     });
@@ -684,6 +820,18 @@ async function download() {
     bytes = state.workingBytes;
   }
   if (!bytes) return;
+  // Put split parts back into one mesh so the file keeps the input's structure.
+  const srcDoc = reduced ? reducedDoc : state.workingDoc;
+  if (splitRecords.length && !keepSplitInput.checked && srcDoc && state.io) {
+    const io = state.io;
+    try {
+      bytes = await withBusy('書き出し中…', () => toGLB(io, mergeSplitMeshes(srcDoc, splitRecords)));
+    } catch (err) {
+      console.error(err);
+      status(`書き出しエラー: ${friendlyError(err)}`, true);
+      return;
+    }
+  }
   const suffix = reduced ? '_reduced' : '_edit';
   const buf = bytes.slice().buffer;
   const blob = new Blob([buf], { type: 'model/gltf-binary' });
@@ -799,6 +947,33 @@ outlinerMeshBtn.addEventListener('click', () => {
 });
 
 deleteNodeBtn.addEventListener('click', deleteSelected);
+undoBtn.addEventListener('click', undo);
+redoBtn.addEventListener('click', redo);
+
+// Maya-style shortcuts (F / A are handled by the viewer).
+window.addEventListener('keydown', (e) => {
+  if (isTyping() || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (k === 'z') {
+      e.preventDefault();
+      void (e.shiftKey ? redo() : undo());
+    } else if (k === 'y') {
+      e.preventDefault();
+      void redo();
+    }
+    return;
+  }
+  if (e.repeat) return;
+  if (k === 'z') void (e.shiftKey ? redo() : undo());
+  else if (k === 'w') gizmoMove.click();
+  else if (k === 'e') gizmoRotate.click();
+  else if (k === '4') wireOnly.click();
+  else if (k === '5') wireOff.click();
+  else if (k === '6') wireBoth.click();
+  else if (k === 'h' && state.selectedName) toggleHidden(state.selectedName);
+  else if ((k === 'delete' || k === 'backspace') && state.selectedName && !busy) void deleteSelected();
+});
 morphDeleteBtn.addEventListener('click', deleteCheckedMorphs);
 morphDeleteAllBtn.addEventListener('click', deleteAllMorphs);
 morphResetBtn.addEventListener('click', resetMorphs);
@@ -863,6 +1038,6 @@ document.addEventListener('drop', (e) => e.preventDefault());
 
 status(
   'GLB / glTF ファイルをドロップしてください\n' +
-    '操作 (Maya風): Alt+ドラッグ 回転 / 中ドラッグ パン / Alt+右 ズーム / ホイール ズーム\n' +
-    'クリック: 選択 / 空クリック: 選択解除 / F: 選択にフォーカス',
+    '操作 (Maya風): Alt+左 回転 / Alt+中 パン / Alt+右 ズーム / ホイール ズーム\n' +
+    'クリック: 選択 / 空クリック: 解除 / F: 選択にフィット / A: 全体 / Ctrl+Z・Ctrl+Y: 元に戻す・やり直し',
 );
