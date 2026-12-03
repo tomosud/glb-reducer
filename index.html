@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GLB Reducer — glTF/GLB ビュワー &amp; ポリゴンリダクション</title>
+  <style>
+    :root {
+      --bg: #15181c;
+      --panel: #1e2228;
+      --panel2: #262b33;
+      --text: #d8dce2;
+      --muted: #8a919c;
+      --accent: #4da3ff;
+      --border: #333a44;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      font-family: "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      overflow: hidden;
+    }
+    #sidebar {
+      width: 320px;
+      min-width: 320px;
+      height: 100%;
+      overflow-y: auto;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 12px;
+    }
+    #viewport { flex: 1; position: relative; min-width: 0; }
+    #canvas { width: 100%; height: 100%; display: block; }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    h1 small { color: var(--muted); font-weight: normal; font-size: 11px; }
+    section {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-top: 10px;
+    }
+    section > h2 {
+      font-size: 12px;
+      margin: 0 0 8px;
+      color: var(--accent);
+      letter-spacing: 0.05em;
+    }
+    .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+    .row label { flex: 0 0 96px; color: var(--muted); }
+    .row input[type="range"] { flex: 1; min-width: 0; }
+    .row .val { flex: 0 0 56px; text-align: right; font-variant-numeric: tabular-nums; }
+    select, input[type="number"], button {
+      background: #30363f;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 13px;
+    }
+    select { flex: 1; min-width: 0; }
+    input[type="number"] { width: 80px; }
+    button { cursor: pointer; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.4; cursor: default; }
+    button.primary {
+      background: var(--accent);
+      color: #0b1420;
+      font-weight: 600;
+      border: none;
+      padding: 7px 10px;
+      width: 100%;
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.1); }
+    #dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 8px;
+      padding: 18px 10px;
+      text-align: center;
+      color: var(--muted);
+      cursor: pointer;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    #dropzone:hover, #dropzone.dragover { border-color: var(--accent); color: var(--text); }
+    #dropzone strong { color: var(--text); }
+    table.stats { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    table.stats th { text-align: left; font-weight: normal; color: var(--muted); padding: 2px 0; }
+    table.stats td { text-align: right; padding: 2px 0; }
+    table.stats td.after { color: #7fd48a; }
+    .seg { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    .seg button { flex: 1; border: none; border-radius: 0; background: transparent; padding: 5px 0; }
+    .seg button.active { background: var(--accent); color: #0b1420; font-weight: 600; }
+    #status {
+      position: absolute;
+      left: 12px; bottom: 12px;
+      background: rgba(20, 24, 30, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      max-width: 70%;
+      pointer-events: none;
+      white-space: pre-wrap;
+    }
+    #status.error { color: #ff8585; }
+    #busy {
+      position: absolute; inset: 0;
+      background: rgba(10, 12, 16, 0.6);
+      display: none;
+      align-items: center; justify-content: center;
+      font-size: 15px;
+      z-index: 10;
+    }
+    #busy.show { display: flex; }
+    #viewport.dragover::after {
+      content: "ドロップして読み込み";
+      position: absolute; inset: 10px;
+      border: 3px dashed var(--accent);
+      border-radius: 12px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 20px; color: var(--accent);
+      background: rgba(20, 30, 45, 0.5);
+      pointer-events: none;
+    }
+    .hint { color: var(--muted); font-size: 11px; margin: 4px 0 0; line-height: 1.5; }
+    .checkrow { display: flex; align-items: center; gap: 6px; margin: 6px 0; color: var(--muted); }
+    footer { margin-top: 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <h1>GLB Reducer <small>glTF/GLB ビュワー &amp; リダクション</small></h1>
+
+    <section>
+      <div id="dropzone">
+        <strong>GLB / glTF をドロップ</strong><br />
+        またはクリックして選択<br />
+        <span style="font-size:11px">.gltf は .bin / テクスチャも一緒に選択</span>
+      </div>
+      <input id="fileInput" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,.hdr" style="display:none" />
+      <p class="hint" id="fileName">ファイル未読み込み</p>
+    </section>
+
+    <section>
+      <h2>統計</h2>
+      <table class="stats">
+        <tr><th></th><td>元</td><td class="after">削減後</td></tr>
+        <tr><th>三角形</th><td id="triBefore">-</td><td class="after" id="triAfter">-</td></tr>
+        <tr><th>頂点</th><td id="vertBefore">-</td><td class="after" id="vertAfter">-</td></tr>
+        <tr><th>サイズ</th><td id="sizeBefore">-</td><td class="after" id="sizeAfter">-</td></tr>
+      </table>
+    </section>
+
+    <section>
+      <h2>リダクション</h2>
+      <div class="row">
+        <label for="ratio">目標比率</label>
+        <input id="ratio" type="range" min="1" max="100" value="50" />
+        <span class="val" id="ratioVal">50%</span>
+      </div>
+      <div class="row">
+        <label for="errorTol">許容誤差</label>
+        <input id="errorTol" type="range" min="0" max="100" value="60" />
+        <span class="val" id="errorVal">0.01</span>
+      </div>
+      <div class="checkrow">
+        <input id="lockBorder" type="checkbox" />
+        <label for="lockBorder">境界エッジを固定 (lockBorder)</label>
+      </div>
+      <div class="row">
+        <label for="weldTol">頂点マージ距離</label>
+        <input id="weldTol" type="number" min="0" step="0.0001" value="0" />
+      </div>
+      <p class="hint">マージ距離 &gt; 0 で、指定距離以内の頂点を位置ベースで強制マージしてから削減します (シーム破壊の可能性あり)。0 なら完全一致の頂点のみマージ。</p>
+      <div class="row" style="margin-top:10px">
+        <button id="reduceBtn" class="primary" disabled>リダクション実行</button>
+      </div>
+      <div class="row">
+        <label>表示</label>
+        <div class="seg" style="flex:1">
+          <button id="showOriginal" class="active" disabled>元</button>
+          <button id="showReduced" disabled>削減後</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="downloadBtn" class="primary" disabled>GLB をダウンロード</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>ポーズテスト (スキンメッシュ)</h2>
+      <div class="row">
+        <label for="poseAmount">ボーン回転</label>
+        <input id="poseAmount" type="range" min="0" max="100" value="0" disabled />
+        <span class="val" id="poseVal">0%</span>
+      </div>
+      <div class="row">
+        <label for="poseAxis">回転軸</label>
+        <select id="poseAxis" disabled>
+          <option value="x">X 軸</option>
+          <option value="y">Y 軸</option>
+          <option value="z">Z 軸</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="clipSelect">アニメ再生</label>
+        <select id="clipSelect" disabled>
+          <option value="">(なし)</option>
+        </select>
+      </div>
+      <p class="hint" id="poseHint">スキンメッシュを含むモデルを読み込むと有効になります。全ボーンに一定の回転を加えて、削減後のスキニング破綻を確認できます。</p>
+    </section>
+
+    <section>
+      <h2>照明 (IBL)</h2>
+      <div class="row">
+        <label for="envSelect">環境</label>
+        <select id="envSelect">
+          <option value="room">スタジオ (内蔵)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="exposure">露出</label>
+        <input id="exposure" type="range" min="-30" max="30" value="0" />
+        <span class="val" id="exposureVal">1.00</span>
+      </div>
+      <div class="row">
+        <label for="envRot">環境の回転</label>
+        <input id="envRot" type="range" min="0" max="360" value="0" />
+        <span class="val" id="envRotVal">0°</span>
+      </div>
+      <div class="checkrow">
+        <input id="bgVisible" type="checkbox" checked />
+        <label for="bgVisible">背景に環境を表示</label>
+      </div>
+      <div class="checkrow">
+        <input id="gridVisible" type="checkbox" checked />
+        <label for="gridVisible">グリッド表示</label>
+      </div>
+      <p class="hint">.hdr ファイルをドロップするとカスタム環境として使えます。</p>
+    </section>
+
+    <footer>
+      ブラウザ内で完結 (アップロードなし)。<br />
+      Powered by <a href="https://threejs.org" target="_blank" rel="noreferrer">three.js</a> /
+      <a href="https://gltf-transform.dev" target="_blank" rel="noreferrer">glTF-Transform</a> /
+      <a href="https://github.com/zeux/meshoptimizer" target="_blank" rel="noreferrer">meshoptimizer</a><br />
+      HDRI: <a href="https://polyhaven.com" target="_blank" rel="noreferrer">Poly Haven</a> (CC0)
+    </footer>
+  </div>
+
+  <div id="viewport">
+    <canvas id="canvas"></canvas>
+    <div id="status">モデルを読み込んでください</div>
+    <div id="busy">処理中…</div>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
